@@ -10,28 +10,31 @@ Markdown 구조 가중치와 의미적 유사도를 결합해 의미 있는 해�
 - 후보 키워드 상한으로 과도한 임베딩 연산 방지
 """
 
+# pylint: disable=broad-except
+
 from __future__ import annotations
 
+# Standard library
 import argparse
 import asyncio
 import logging
 import sys
-import requests
+import threading
 from collections import defaultdict
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-import threading
+from math import sqrt
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-# 무거운 의존성은 지연 임포트:
-# 최초 사용 시 로드해 CLI 도움말/--help가 빠르게 동작하도록 함
+# Third-party
 import mistune
 from kiwipiepy import Kiwi
 
-# Import stop words from the utils module
-# Assumes the project structure is: python_analyzer/utils/stop_words.py
-from utils.stop_words import KO_STOP_WORDS, EN_STOP_WORDS
+# Local application
+from python_analyzer.utils.logger import logger
+from python_analyzer.utils.stop_words import KO_STOP_WORDS, EN_STOP_WORDS
+from python_analyzer.modules.ollama import get_ollama_client, OllamaClient
 
 STOP_WORDS = KO_STOP_WORDS.union(EN_STOP_WORDS)
 
@@ -56,38 +59,6 @@ STRUCTURAL_WEIGHTS: Dict[str, float] = {
     "codespan": 4.0,
     "paragraph": 1.0,
 }
-
-
-def setup_model_and_device() -> None:
-    """SentenceTransformer 모델과 디바이스를 한 번만 초기화.
-
-    우선순위: CUDA → MPS → CPU. 인코딩 실패 시 CPU로 폴백.
-    """
-    if STATE.model is not None:
-        return
-    # 다중 스레드 진입 시 단 한 번만 초기화되도록 보호
-    with _MODEL_LOCK:
-        if STATE.model is not None:
-            return
-
-    # 지연 임포트
-    import torch
-    from sentence_transformers import SentenceTransformer
-
-    model_name = "jhgan/ko-sroberta-multitask"
-    logging.info("Loading model: %s", model_name)
-    model = SentenceTransformer(model_name)
-
-    # 디바이스 선택
-    if torch.cuda.is_available():
-        device = "cuda"
-    elif torch.backends.mps.is_available():  # Apple Silicon
-        device = "mps"
-    else:
-        device = "cpu"
-
-    logging.info("Using device: %s", device)
-    STATE.model = model.to(device)
 
 
 def _get_thread_kiwi() -> Kiwi:
@@ -179,8 +150,7 @@ def extract_meaningful_keywords(
     Returns:
         list[str]: A list of final hashtags (e.g., ["#Keyword1", "#Keyword2"]).
     """
-    setup_model_and_device()
-
+    # Use Ollama for embeddings; text emptiness check remains the same.
     if not text.strip():
         return []
 
@@ -197,53 +167,49 @@ def extract_meaningful_keywords(
     if not candidate_keywords:
         return []
 
-    # Step 2: Calculate semantic similarity between the whole document and each keyword.
-    # no_grad + convert_to_tensor + normalize로 성능/안정성 향상
-    from sentence_transformers import util
-    import torch
+    # Step 2: Use Ollama to obtain embeddings for the document and the
+    # candidate keywords, then compute cosine similarities locally.
+    ollama = get_ollama_client()
 
-    model = STATE.model
-    assert model is not None, "Model must be initialized."
-
-    try:
-        with torch.inference_mode():
-            doc_embedding = model.encode(
-                text,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-            )
-            keyword_embeddings = model.encode(
-                candidate_keywords,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-            )
-            cosine_scores = util.cos_sim(doc_embedding, keyword_embeddings)[0]
-    except (RuntimeError, ValueError) as e:
-        # MPS 등에서 드문 오류가 발생할 수 있으므로 CPU로 재시도
-        logging.warning(
-            "Encoding failed on current device (%s). Falling back to CPU.", e
+    # Ollama's /api/embed returns embeddings under several shapes; the
+    # client normalizes that. Use synchronous wrapper for simplicity.
+    doc_embs = ollama.embed_texts_sync("embeddinggemma", [text])
+    if not doc_embs:
+        logger.warning(
+            "Ollama did not return a document embedding; skipping semantic step."
         )
-        model.to("cpu")
-        with torch.inference_mode():
-            doc_embedding = model.encode(
-                text,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
+        cosine_scores = [0.0] * len(candidate_keywords)
+    else:
+        doc_embedding = doc_embs[0]
+        keyword_embs = ollama.embed_texts_sync("embeddinggemma", candidate_keywords)
+        if not keyword_embs or len(keyword_embs) != len(candidate_keywords):
+            logger.warning(
+                "Ollama did not return embeddings for all keywords;"
+                " falling back to zero similarity."
             )
-            keyword_embeddings = model.encode(
-                candidate_keywords,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-            )
-            cosine_scores = util.cos_sim(doc_embedding, keyword_embeddings)[0]
+            cosine_scores = [0.0] * len(candidate_keywords)
+        else:
+
+            def dot(a, b):
+                """Calculate dot product of two vectors."""
+                return sum(x * y for x, y in zip(a, b))
+
+            def norm(a):
+                """Calculate vector norm."""
+                return sqrt(sum(x * x for x in a))
+
+            doc_norm = norm(doc_embedding) or 1.0
+            cosine_scores = [
+                dot(doc_embedding, k) / (doc_norm * (norm(k) or 1.0))
+                for k in keyword_embs
+            ]
 
     # Step 3: Calculate the final score for each keyword.
     # Final Score = (Structural Score) * (1 + Semantic Similarity Score)
     # Adding 1 to semantic score ensures it's always positive and gives it impact.
-    cosine_scores_np = cosine_scores.cpu().numpy()
     final_scores: Dict[str, float] = {}
-    for i, keyword in enumerate(candidate_keywords):
-        semantic_score = 1.0 + float(cosine_scores_np[i])
+    for idx, keyword in enumerate(candidate_keywords):
+        semantic_score = 1.0 + float(cosine_scores[idx])
         structural_score = float(structural_scores[keyword])
         final_scores[keyword] = structural_score * semantic_score
 
@@ -257,92 +223,25 @@ def extract_meaningful_keywords(
     return hashtags
 
 
-def _ping_ollama() -> bool:
-    """Ollama API가 실행 중인지 확인합니다."""
-    url = "http://localhost:11434/"
-    try:
-        response = requests.get(url, timeout=5)
-        response.raise_for_status()
-        return True
-    except requests.RequestException as e:
-        logging.error("Ollama API에 연결할 수 없습니다: %s", e)
-        return False
+def get_structural_candidates(
+    text: str, max_candidates: int = 300
+) -> Tuple[List[str], Dict[str, float]]:
+    """Extract structural candidate keywords and their scores.
+
+    This isolates the CPU-bound Kiwi work so it can be executed in a
+    ThreadPoolExecutor while keeping network calls async in the main loop.
+    Returns (candidate_keywords, structural_scores).
+    """
+    structural_scores = extract_keywords_with_weights(text)
+    if not structural_scores:
+        return [], {}
+    candidate_keywords = sorted(
+        structural_scores.keys(), key=lambda kw: structural_scores[kw], reverse=True
+    )[: max(1, max_candidates)]
+    return candidate_keywords, structural_scores
 
 
-def check_with_ollama(
-    model_name: str,
-    contents: str,
-    keywords: list[str],
-) -> list[str]:
-    """Ollama 모델을 사용하여 키워드를 검증하고 필터링합니다."""
-
-    if not _ping_ollama():
-        logging.warning("Ollama API가 실행 중이지 않습니다. 키워드 검증을 건너뜁니다.")
-        return keywords
-
-    max_tries = 3
-    tried_count = 0
-    url = "http://localhost:11434/api/generate"
-    headers = {"Content-Type": "application/json"}
-
-    prompt = "당신은 해당 문서 내 키워드 추출을 도와주는 전문가입니다.\n"
-    prompt += "키워드 추출 과정에서 문서 전체를 설명하기에"
-    prompt += " 부적절하거나 포괄적인 키워드를 제거하고, "
-    prompt += "문서 전체를 대변할 수 있는 의미있는 해시태그를"
-    prompt += " 선택하는 것을 주 목적으로 합니다.\n"
-    prompt += f"다음은 마크다운 문서의 내용입니다:\n{contents}\n"
-    prompt += "아래 키워드 목록에서 문서와 관련 없는 키워드를 제거하고"
-    prompt += " 의미 있는 해시태그로 사용할 수 있는 것만 선택하세요:\n"
-    prompt += ", ".join(keywords)
-    prompt += "\n의미 있는 해시태그만 쉼표로 구분하여 반환하세요."
-    prompt += "\n만약 문서 내 더 적절한 키워드로 판단되는 것이 있다면,"
-    prompt += " 해당 키워드로 대체하여 반환하세요."
-    prompt += "\n예: #키워드1, #키워드2"
-
-    payload = {
-        "model": model_name,
-        "prompt": prompt,
-        "options": {
-            "temperature": 0.1,  # 약간의 유연성을 부여
-            "top_p": 0.7,  # 반복 루프 탈출을 위한 핵심 파라미터
-            "frequency_penalty": 0.8,  # 동일 단어 반복 억제
-        },
-        "stream": False,
-    }
-
-    while tried_count < max_tries:
-        try:
-            response = requests.post(url, headers=headers, json=payload, timeout=120)
-            response.raise_for_status()
-            data = response.json()
-            thinking = data.get("thinking", "")
-            if thinking:
-                logging.debug("Ollama 생각 과정: %s", thinking)
-            content = data["response"]
-            filtered_keywords = [kw.strip() for kw in content.split(",") if kw.strip()]
-            filtered_keywords = [kw.replace(" ", "_") for kw in filtered_keywords]
-            return filtered_keywords
-        except requests.RequestException as e:
-            resp = getattr(e, "response", None)
-            if tried_count >= max_tries - 1:
-                logging.error("Ollama API 요청 실패(최대 재시도 도달): %s", e)
-                return keywords
-            if isinstance(e, requests.Timeout):
-                logging.error("Ollama API 요청이 시간 초과되었습니다: %s", e)
-                return keywords
-            if resp is not None and getattr(resp, "status_code", None) == 404:
-                logging.error("Ollama 모델을 찾을 수 없습니다: %s", model_name)
-                return keywords
-            logging.warning(
-                "Ollama API 요청 실패: %s. 재시도합니다 (%d/%d)",
-                e,
-                tried_count + 1,
-                max_tries,
-            )
-            tried_count += 1
-            continue
-
-    return keywords  # 모든 시도 실패 시 원래 키워드 반환
+# Note: OllamaClient is imported at the top from python_analyzer.modules.ollama
 
 
 if __name__ == "__main__":
@@ -350,19 +249,20 @@ if __name__ == "__main__":
 
     if os.environ.get("SIMPLE_TEST") == "1":
         logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-        logging.info(
+        logger.info(
             "Starting test of extract_meaningful_keywords and check_with_ollama"
         )
 
         asset_dirs = Path(__file__).resolve().parents[1] / "assets"
-        test_file = asset_dirs.glob("*.md").__next__()
+        test_file = next(asset_dirs.glob("*.md"))
         test_content = test_file.read_text(encoding="utf-8")
         test_keywords = extract_meaningful_keywords(
             test_content,
             top_n=20,
         )
-        checked = check_with_ollama("gpt-oss:20b", test_content, test_keywords)
-        logging.info("Checked keywords: %s", checked)
+        client = OllamaClient()
+        checked = client.check_keywords_sync("gpt-oss:20b", test_content, test_keywords)
+        logger.info("Checked keywords: %s", checked)
         sys.exit(0)
 
     def build_parser() -> argparse.ArgumentParser:
@@ -415,68 +315,150 @@ if __name__ == "__main__":
         level=getattr(logging, args.log_level),
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
+
     matched: Dict[int, Dict[str, Any]] = {}
-    logging.info("Start processing with args: %s", args)
+    logger.info("Start processing with args: %s", args)
 
     # 입력 소스 결정
     if args.assets is not None:
         target_path = Path(args.assets)
         if not target_path.exists():
-            logging.error("지정된 경로가 존재하지 않습니다: %s", target_path)
+            logger.error("지정된 경로가 존재하지 않습니다: %s", target_path)
             sys.exit(1)
         if target_path.is_file():
-            logging.error("지정된 경로는 디렉터리가 아닙니다: %s", target_path)
+            logger.error("지정된 경로는 디렉터리가 아닙니다: %s", target_path)
             sys.exit(1)
-
-        async def _process_one(
-            idx: int, note_file: Path, ex: ThreadPoolExecutor
-        ) -> Tuple[int, str, str, List[str]]:
-            loop = asyncio.get_running_loop()
-            # 파일 읽기 (스레드)
-            try:
-                file_text = await loop.run_in_executor(
-                    ex, partial(note_file.read_text, encoding="utf-8")
-                )
-            except (OSError, UnicodeDecodeError) as e:
-                logging.error("파일을 읽을 수 없습니다 (%s): %s", note_file, e)
-                return idx, note_file.name, "", []
-
-            # 키워드 추출 (스레드)
-            tags = await loop.run_in_executor(
-                ex,
-                partial(
-                    extract_meaningful_keywords,
-                    file_text,
-                    top_n=args.top_n,
-                    max_candidates=args.max_candidates,
-                ),
-            )
-
-            # Ollama로 검증 (선택, 스레드)
-            if args.ollama_model:
-                tags = await loop.run_in_executor(
-                    ex,
-                    partial(check_with_ollama, args.ollama_model, file_text, tags),
-                )
-            return idx, note_file.name, file_text, tags
 
         async def _run_assets() -> None:
             files = sorted(target_path.glob("*.md"))
             if not files:
-                logging.warning("분석할 .md 파일이 없습니다: %s", target_path)
+                logger.warning("분석할 .md 파일이 없습니다: %s", target_path)
                 return
-            # 모델을 먼저 메인 스레드에서 1회 초기화하여 중복 로드를 방지
-            setup_model_and_device()
+            # Ollama provides embeddings so heavy model initialization
+            # is no longer required here.
+            # Ollama client (optional)
+            asset_ollama_client = None
+            if args.ollama_model:
+                asset_ollama_client = OllamaClient()
+            else:
+                asset_ollama_client = None
+
             with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+
+                async def _process_one(
+                    idx: int, note_file: Path, ex: ThreadPoolExecutor
+                ) -> Tuple[int, str, str, List[str]]:
+                    loop = asyncio.get_running_loop()
+                    # 파일 읽기 (스레드)
+                    try:
+                        file_text = await loop.run_in_executor(
+                            ex, partial(note_file.read_text, encoding="utf-8")
+                        )
+                    except (OSError, UnicodeDecodeError) as e:
+                        logger.error("파일을 읽을 수 없습니다 (%s): %s", note_file, e)
+                        return idx, note_file.name, "", []
+
+                    # 구조적 후보(무거운 KiWi 작업)는 스레드에서 수행
+                    candidate_keywords, structural_scores = await loop.run_in_executor(
+                        ex,
+                        partial(
+                            get_structural_candidates,
+                            file_text,
+                            args.max_candidates,
+                        ),
+                    )
+
+                    # 바로 반환할 상황(빈 텍스트 등)
+                    if not candidate_keywords:
+                        return idx, note_file.name, file_text, []
+
+                    # Ollama 호출은 현재(이벤트 루프)에서 async로 실행
+                    if asset_ollama_client is None:
+                        # no Ollama: return structural top keywords limited by top_n
+                        return (
+                            idx,
+                            note_file.name,
+                            file_text,
+                            [f"#{kw}" for kw in candidate_keywords[: args.top_n]],
+                        )
+
+                    # Request document embedding and keyword embeddings async
+                    try:
+                        doc_embs = await asset_ollama_client.embed_texts(
+                            "embeddinggemma", [file_text]
+                        )
+                    except Exception:
+                        doc_embs = []
+
+                    if not doc_embs:
+                        # no embeddings -> fallback to structural top keywords
+                        return (
+                            idx,
+                            note_file.name,
+                            file_text,
+                            [f"#{kw}" for kw in candidate_keywords[: args.top_n]],
+                        )
+
+                    try:
+                        kw_embs = await asset_ollama_client.embed_texts(
+                            "embeddinggemma", candidate_keywords
+                        )
+                    except Exception:
+                        kw_embs = []
+
+                    if not kw_embs or len(kw_embs) != len(candidate_keywords):
+                        return (
+                            idx,
+                            note_file.name,
+                            file_text,
+                            [f"#{kw}" for kw in candidate_keywords[: args.top_n]],
+                        )
+
+                    def dot(a, b):
+                        return sum(x * y for x, y in zip(a, b))
+
+                    def norm(a):
+                        return sqrt(sum(x * x for x in a))
+
+                    doc_embedding = doc_embs[0]
+                    doc_norm = norm(doc_embedding) or 1.0
+                    cosine_scores = [
+                        dot(doc_embedding, k) / (doc_norm * (norm(k) or 1.0))
+                        for k in kw_embs
+                    ]
+
+                    final_scores: Dict[str, float] = {}
+                    for idx2, keyword in enumerate(candidate_keywords):
+                        semantic_score = 1.0 + float(cosine_scores[idx2])
+                        structural_score = float(structural_scores[keyword])
+                        final_scores[keyword] = structural_score * semantic_score
+
+                    sorted_keywords = sorted(
+                        final_scores.keys(),
+                        key=lambda kw: final_scores[kw],
+                        reverse=True,
+                    )
+                    top_keywords = sorted_keywords[: args.top_n]
+                    hashtags = [f"#{kw}" for kw in top_keywords]
+                    return idx, note_file.name, file_text, hashtags
+
                 tasks = [_process_one(i, f, ex) for i, f in enumerate(files)]
                 results = await asyncio.gather(*tasks)
             # 결과를 입력 순서대로 출력 및 matched 채우기
-            for idx, filename, text_val, tags in results:
+            for idx, filename, text_val, res_tags in results:
                 if not text_val:
                     continue
-                matched[idx] = {"text": text_val, "tags": tags}
+                matched[idx] = {"text": text_val, "tags": res_tags}
                 print(f"--- Analyzing: {filename} ---")
-                print(" ".join(tags), "\n")
+                print(" ".join(res_tags), "\n")
+
+            # close ollama client if opened (we are inside an async function)
+            if asset_ollama_client is not None:
+                try:
+                    await asset_ollama_client.aclose()
+                except Exception:
+                    # Best-effort: ignore errors during close
+                    pass
 
         asyncio.run(_run_assets())
         sys.exit(0)
@@ -496,7 +478,7 @@ if __name__ == "__main__":
     if args.file:
         p = Path(args.file)
         if not p.exists():
-            logging.error("파일이 존재하지 않습니다: %s", p)
+            logger.error("파일이 존재하지 않습니다: %s", p)
             sys.exit(1)
         input_text = p.read_text(encoding="utf-8")
     else:
@@ -512,17 +494,22 @@ if __name__ == "__main__":
 
     if args.ollama_model:
         if not args.ollama_model.strip():
-            logging.error("Ollama 모델 이름이 비어 있습니다.")
+            logger.error("Ollama 모델 이름이 비어 있습니다.")
             sys.exit(1)
-        logging.info("Checking keywords with Ollama model: %s", args.ollama_model)
+        logger.info("Checking keywords with Ollama model: %s", args.ollama_model)
 
-        for i in matched:
-            tags = check_with_ollama(
-                args.ollama_model,
-                matched[i]["text"],
-                matched[i]["tags"],
+        ollama_client = OllamaClient()
+        for i, (key, value) in enumerate(matched.items()):
+            tags = ollama_client.check_keywords_sync(
+                args.ollama_model, value["text"], value["tags"]
             )
             matched[i]["tags"] = tags
 
-    for i in matched:
-        print(" ".join(matched[i]["tags"]))
+        try:
+            asyncio.run(ollama_client.aclose())
+        except RuntimeError:
+            # event loop already running; ignore cleanup
+            pass
+
+    for i, (key, value) in enumerate(matched.items()):
+        print(" ".join(value["tags"]))
