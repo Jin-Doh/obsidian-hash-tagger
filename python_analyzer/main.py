@@ -25,32 +25,32 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from math import sqrt
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Iterable
 
 # Third-party
 import mistune
 from kiwipiepy import Kiwi
 
+from python_analyzer.modules.ollama import OllamaClient, get_ollama_client
+
 # Local application
 from python_analyzer.utils.logger import logger
-from python_analyzer.utils.stop_words import KO_STOP_WORDS, EN_STOP_WORDS
-from python_analyzer.modules.ollama import get_ollama_client, OllamaClient
+from python_analyzer.utils.stop_words import EN_STOP_WORDS, KO_STOP_WORDS
 
 STOP_WORDS = KO_STOP_WORDS.union(EN_STOP_WORDS)
 
 
 class _State:
     model: Any = None
-    kiwi: Optional[Kiwi] = None
+    kiwi: Kiwi | None = None
 
 
 STATE = _State()
 _THREAD_LOCAL = threading.local()
-_MODEL_LOCK = threading.Lock()
 
 # --- Weights based on Markdown structure ---
 # Keywords found in these elements will be given higher scores.
-STRUCTURAL_WEIGHTS: Dict[str, float] = {
+STRUCTURAL_WEIGHTS: dict[str, float] = {
     "heading": 5.0,
     "strong": 3.0,
     "emphasis": 2.0,
@@ -68,7 +68,7 @@ def _get_thread_kiwi() -> Kiwi:
     return _THREAD_LOCAL.kiwi  # type: ignore[attr-defined]
 
 
-def _walk_ast_collect_texts(ast_obj, texts_by_weight: Dict[float, List[str]]) -> None:
+def _walk_ast_collect_texts(ast_obj, texts_by_weight: dict[float, list[str]]) -> None:
     """Mistune AST를 순회해 가중치별 텍스트를 수집."""
 
     def push_text(segment: str, weight: float) -> None:
@@ -98,10 +98,10 @@ def _walk_ast_collect_texts(ast_obj, texts_by_weight: Dict[float, List[str]]) ->
 
 
 def _analyze_buckets_with_kiwi(
-    kiwi: Kiwi, texts_by_weight: Dict[float, List[str]]
-) -> Dict[str, float]:
+    kiwi: Kiwi, texts_by_weight: dict[float, list[str]]
+) -> dict[str, float]:
     """Kiwi로 버킷 텍스트를 분석하여 가중치 합산 키워드 사전을 반환."""
-    keyword_weights: Dict[str, float] = defaultdict(float)
+    keyword_weights: dict[str, float] = defaultdict(float)
 
     def accumulate(analyzed_sentences, weight: float) -> None:
         for sentence_tuple in analyzed_sentences or []:
@@ -123,13 +123,13 @@ def _analyze_buckets_with_kiwi(
     return keyword_weights
 
 
-def extract_keywords_with_weights(md_text: str) -> Dict[str, float]:
+def extract_keywords_with_weights(md_text: str) -> dict[str, float]:
     """Mistune AST 기반으로 구조 가중치가 반영된 후보 키워드를 추출."""
     # 병렬 실행 시에도 안전하도록 스레드 로컬 Kiwi 사용
     kiwi = _get_thread_kiwi()
     markdown_parser = mistune.create_markdown(renderer=None)
     ast_obj = markdown_parser(md_text)
-    texts_by_weight: Dict[float, List[str]] = defaultdict(list)
+    texts_by_weight: dict[float, list[str]] = defaultdict(list)
     _walk_ast_collect_texts(ast_obj, texts_by_weight)
     return _analyze_buckets_with_kiwi(kiwi, texts_by_weight)
 
@@ -138,7 +138,7 @@ def extract_meaningful_keywords(
     text: str,
     top_n: int = 5,
     max_candidates: int = 300,
-) -> List[str]:
+) -> list[str]:
     """
     Extracts the final keywords by combining structural weights and semantic similarity.
 
@@ -207,7 +207,7 @@ def extract_meaningful_keywords(
     # Step 3: Calculate the final score for each keyword.
     # Final Score = (Structural Score) * (1 + Semantic Similarity Score)
     # Adding 1 to semantic score ensures it's always positive and gives it impact.
-    final_scores: Dict[str, float] = {}
+    final_scores: dict[str, float] = {}
     for idx, keyword in enumerate(candidate_keywords):
         semantic_score = 1.0 + float(cosine_scores[idx])
         structural_score = float(structural_scores[keyword])
@@ -225,7 +225,7 @@ def extract_meaningful_keywords(
 
 def get_structural_candidates(
     text: str, max_candidates: int = 300
-) -> Tuple[List[str], Dict[str, float]]:
+) -> tuple[list[str], dict[str, float]]:
     """Extract structural candidate keywords and their scores.
 
     This isolates the CPU-bound Kiwi work so it can be executed in a
@@ -316,7 +316,7 @@ if __name__ == "__main__":
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
 
-    matched: Dict[int, Dict[str, Any]] = {}
+    matched: dict[int, dict[str, Any]] = {}
     logger.info("Start processing with args: %s", args)
 
     # 입력 소스 결정
@@ -347,7 +347,7 @@ if __name__ == "__main__":
 
                 async def _process_one(
                     idx: int, note_file: Path, ex: ThreadPoolExecutor
-                ) -> Tuple[int, str, str, List[str]]:
+                ) -> tuple[int, str, str, list[str]]:
                     loop = asyncio.get_running_loop()
                     # 파일 읽기 (스레드)
                     try:
@@ -427,7 +427,7 @@ if __name__ == "__main__":
                         for k in kw_embs
                     ]
 
-                    final_scores: Dict[str, float] = {}
+                    final_scores: dict[str, float] = {}
                     for idx2, keyword in enumerate(candidate_keywords):
                         semantic_score = 1.0 + float(cosine_scores[idx2])
                         structural_score = float(structural_scores[keyword])

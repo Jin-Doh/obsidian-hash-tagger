@@ -1,9 +1,10 @@
 """Integration tests for OllamaClient module."""
+
 # pylint: disable=missing-function-docstring
 # pylint: disable=protected-access
 
-import os
 import asyncio
+import os
 
 import pytest
 

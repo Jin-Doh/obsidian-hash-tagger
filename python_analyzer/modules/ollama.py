@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from typing import List, Optional
 
 import httpx
 
@@ -53,7 +52,7 @@ class OllamaClient:
         self.max_keepalive_connections = max_keepalive_connections
         self.max_connections = max_connections
         self.http2 = http2
-        self._client: Optional[httpx.AsyncClient] = None
+        self._client: httpx.AsyncClient | None = None
         self._client_loop = None
 
     async def _ensure_client(self) -> httpx.AsyncClient:
@@ -174,8 +173,8 @@ class OllamaClient:
             return False
 
     async def check_keywords(
-        self, model_name: str, contents: str, keywords: List[str]
-    ) -> List[str]:
+        self, model_name: str, contents: str, keywords: list[str]
+    ) -> list[str]:
         """Ask Ollama to filter/validate a list of keywords for the given contents.
 
         Returns a list of filtered/normalized keywords. On network/HTTP errors,
@@ -225,7 +224,7 @@ class OllamaClient:
             )
             return keywords
 
-    async def embed_texts(self, model_name: str, texts: List[str]) -> List[List[float]]:
+    async def embed_texts(self, model_name: str, texts: list[str]) -> list[list[float]]:
         """Request embeddings from an Ollama embedding model.
 
         This sends a POST to '/api/embeddings' with a payload containing the
@@ -292,7 +291,7 @@ class OllamaClient:
             )
             return []
 
-    def _parse_embeddings(self, data) -> Optional[List[List[float]]]:
+    def _parse_embeddings(self, data) -> list[list[float]] | None:
         """Parse embedding response payload into a list of vectors.
 
         Returns None when the payload shape is not recognized.
@@ -320,18 +319,16 @@ class OllamaClient:
         # 4) fallback BFS search
         return self._parse_embeddings_bfs(data)
 
-    def _parse_embeddings_from_embeddings_key(
-        self, data
-    ) -> Optional[List[List[float]]]:
+    def _parse_embeddings_from_embeddings_key(self, data) -> list[list[float]] | None:
         if self._is_list_of_number_lists(data.get("embeddings")):
             return data["embeddings"]
         return None
 
-    def _parse_embeddings_from_data_key(self, data) -> Optional[List[List[float]]]:
+    def _parse_embeddings_from_data_key(self, data) -> list[list[float]] | None:
         data_items = data.get("data")
         if not isinstance(data_items, list):
             return None
-        out: List[List[float]] = []
+        out: list[list[float]] = []
         for item in data_items:
             if (
                 isinstance(item, dict)
@@ -341,14 +338,14 @@ class OllamaClient:
                 out.append(item["embedding"])
         return out if out else None
 
-    def _parse_embeddings_from_common_keys(self, data) -> Optional[List[List[float]]]:
+    def _parse_embeddings_from_common_keys(self, data) -> list[list[float]] | None:
         for key in ("response", "embedding", "vectors"):
             val = data.get(key)
             if self._is_list_of_number_lists(val):
                 return val
         return None
 
-    def _parse_embeddings_bfs(self, data) -> Optional[List[List[float]]]:
+    def _parse_embeddings_bfs(self, data) -> list[list[float]] | None:
         q = deque([data])
         seen = set()
         known_keys = ("embeddings", "data", "response", "embedding", "vectors")
@@ -400,7 +397,7 @@ class OllamaClient:
             )
         )
 
-    def embed_texts_sync(self, model_name: str, texts: List[str]) -> List[List[float]]:
+    def embed_texts_sync(self, model_name: str, texts: list[str]) -> list[list[float]]:
         """Synchronous wrapper for `embed_texts`.
 
         Works similarly to `check_keywords_sync` and enables using the
@@ -420,8 +417,8 @@ class OllamaClient:
             return fut.result()
 
     def check_keywords_sync(
-        self, model_name: str, contents: str, keywords: List[str]
-    ) -> List[str]:
+        self, model_name: str, contents: str, keywords: list[str]
+    ) -> list[str]:
         """Synchronous wrapper for check_keywords usable in synchronous code.
 
         Runs the async call in a new event loop if the current thread has no
@@ -446,9 +443,9 @@ class OllamaClient:
             return fut.result()
 
     def _build_payload(
-        self, model_name: str, contents: str, keywords: List[str]
+        self, model_name: str, contents: str, keywords: list[str]
     ) -> dict:
-        parts: List[str] = []
+        parts: list[str] = []
         parts.append("당신은 해당 문서 내 키워드 추출을 도와주는 전문가입니다.\n")
         parts.append(
             "키워드 추출 과정에서 문서 전체를 설명하기에 부적절하거나 포괄적인 "
